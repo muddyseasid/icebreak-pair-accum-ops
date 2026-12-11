@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .cargo_weight_step import VersionGuardError
 from .packice_leg_intake import IntakeError
-from .polar_epoch_store import EpochNotFoundError, StoreError, VersionConflictError
+from .polar_epoch_store import EpochNotFoundError, PolarEpochRule, StoreError, VersionConflictError
 from .workflow import PolarConvoyWorkflow
 
 
@@ -36,6 +36,26 @@ ROUTE_SPECS: tuple[dict[str, str], ...] = (
         "method": "POST",
         "path": "/api/v1/polar/rollback",
         "summary": "Roll back active epoch rule and isolate pending micro-batch accumulators",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/polar/shadow-epochs",
+        "summary": "Publish a read-only shadow rule version for trial evaluation",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/polar/promote-shadow",
+        "summary": "Promote a validated shadow epoch to primary with optimistic locking",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/polar/arbitrate",
+        "summary": "Budget-aware switch/hold/rollback verdict with explicit evidence",
+    },
+    {
+        "method": "GET",
+        "path": "/api/v1/polar/shadow-state",
+        "summary": "Inspect read-only shadow trial corridor accumulations and counters",
     },
 )
 
@@ -79,10 +99,18 @@ class PolarApiRouter:
                 if legs is None:
                     raise IntakeError("Request body must include 'legs' list")
                 flush = bool(payload.get("flush", True))
+                expected_epoch_id = payload.get("expected_epoch_id")
+                if expected_epoch_id is not None:
+                    expected_epoch_id = str(expected_epoch_id).strip() or None
+                shadow_epoch_id = payload.get("shadow_epoch_id")
+                if shadow_epoch_id is not None:
+                    shadow_epoch_id = str(shadow_epoch_id).strip() or None
                 result = self._workflow.submit_convoy_batch(
                     batch_key=batch_key,
                     raw_legs=legs,
                     flush=flush,
+                    expected_epoch_id=expected_epoch_id,
+                    shadow_epoch_id=shadow_epoch_id,
                 )
                 return HTTPStatus.OK, result
             if upper_method == "POST" and path == "/api/v1/polar/rollback":
@@ -96,6 +124,39 @@ class PolarApiRouter:
                     reason=reason,
                 )
                 return HTTPStatus.OK, result
+            if upper_method == "POST" and path == "/api/v1/polar/shadow-epochs":
+                payload = self._decode_json(body_bytes)
+                result = self._publish_shadow_epoch(payload)
+                return HTTPStatus.OK, result
+            if upper_method == "POST" and path == "/api/v1/polar/promote-shadow":
+                payload = self._decode_json(body_bytes)
+                shadow_epoch_id = str(payload.get("shadow_epoch_id", "")).strip()
+                if not shadow_epoch_id:
+                    raise IntakeError("Request body must include non-empty 'shadow_epoch_id'")
+                expected_version = int(payload.get("expected_version", -1))
+                reason = str(payload.get("reason", "shadow_promotion")).strip() or "shadow_promotion"
+                result = self._workflow.promote_shadow_epoch(
+                    shadow_epoch_id=shadow_epoch_id,
+                    expected_version=expected_version,
+                    reason=reason,
+                )
+                return HTTPStatus.OK, result
+            if upper_method == "POST" and path == "/api/v1/polar/arbitrate":
+                payload = self._decode_json(body_bytes)
+                shadow_epoch_id = str(payload.get("shadow_epoch_id", "")).strip()
+                if not shadow_epoch_id:
+                    raise IntakeError("Request body must include non-empty 'shadow_epoch_id'")
+                primary_regression = bool(payload.get("primary_regression", False))
+                result = self._workflow.arbitrate_shadow(
+                    shadow_epoch_id=shadow_epoch_id,
+                    primary_regression=primary_regression,
+                )
+                return HTTPStatus.OK, result
+            if upper_method == "GET" and path == "/api/v1/polar/shadow-state":
+                shadow_epoch_id = query.get("shadow_epoch_id", [""])[0].strip()
+                if not shadow_epoch_id:
+                    raise IntakeError("Query string must include non-empty 'shadow_epoch_id'")
+                return HTTPStatus.OK, self._workflow.get_shadow_state(shadow_epoch_id)
             return HTTPStatus.NOT_FOUND, {
                 "error": "route_not_found",
                 "method": upper_method,
@@ -120,6 +181,51 @@ class PolarApiRouter:
         if not isinstance(decoded, dict):
             raise IntakeError("JSON request body must be an object")
         return decoded
+
+    def _publish_shadow_epoch(self, payload: dict[str, Any]) -> dict[str, Any]:
+        required = (
+            "epoch_id",
+            "expected_version",
+            "watermark_ts",
+            "baseline_resistance_kpa",
+            "max_drift_kpa",
+            "temperature",
+            "learning_rate",
+            "max_grad_norm",
+            "decay_rate",
+        )
+        missing = [key for key in required if key not in payload]
+        if missing:
+            raise IntakeError(f"Missing shadow epoch fields: {', '.join(missing)}")
+        active = self._workflow.store.get_active_epoch()
+        try:
+            rule = PolarEpochRule(
+                epoch_id=str(payload["epoch_id"]).strip(),
+                version=int(payload.get("version", 0)) or 0,
+                watermark_ts=int(payload["watermark_ts"]),
+                baseline_resistance_kpa=float(payload["baseline_resistance_kpa"]),
+                max_drift_kpa=float(payload["max_drift_kpa"]),
+                temperature=float(payload["temperature"]),
+                learning_rate=float(payload["learning_rate"]),
+                max_grad_norm=float(payload["max_grad_norm"]),
+                decay_rate=float(payload["decay_rate"]),
+                is_active=False,
+                mode="shadow",
+                parent_epoch_id=str(
+                    payload.get("parent_epoch_id") or active.epoch_id
+                ).strip()
+                or active.epoch_id,
+                activation_reason=str(payload.get("activation_reason", "shadow_trial")),
+            )
+        except (TypeError, ValueError) as exc:
+            raise IntakeError(f"Invalid shadow epoch field value: {exc}") from exc
+        result = self._workflow.publish_epoch(
+            rule=rule,
+            expected_version=int(payload["expected_version"]),
+            activate=False,
+        )
+        result["shadow_mode"] = True
+        return result
 
 
 def create_http_server(

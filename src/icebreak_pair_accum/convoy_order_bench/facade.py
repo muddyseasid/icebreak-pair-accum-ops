@@ -257,12 +257,96 @@ class ConvoyOrderBench:
                 store.rollback_to_epoch(rule_v1.epoch_id, reason="fault_replay_rollback")
             )
             cleared = switch_summary.cleared_pending_samples
+
+            # Workflow-level Phase-2 invariants: exact checkpoint restore on
+            # rollback, read-only shadow isolation, stale-epoch request fencing,
+            # and a budget-bounded routing verdict.
+            from icebreak_pair_accum.cargo_weight_step import VersionGuardError as _VersionGuardError
+            from icebreak_pair_accum.workflow import PolarConvoyWorkflow
+
+            trial = PolarConvoyWorkflow(":memory:")
+            try:
+                active = trial.store.get_active_epoch()
+                trial_legs = [
+                    leg.to_dict()
+                    for leg in self.generate_synthetic_legs(16, seed=seed + 5, rule=active)
+                ]
+                trial.submit_convoy_batch("trial-v1", trial_legs, flush=True)
+                pre_rollback_stats = trial.get_state()["corridor_stats"]
+                pre_rollback_weights = trial.get_state()["stepper_state"]["weights"]
+
+                trial_v2 = PolarEpochRule(
+                    epoch_id="polar-ep-trial-v2", version=2,
+                    watermark_ts=active.watermark_ts + 1200,
+                    baseline_resistance_kpa=active.baseline_resistance_kpa, max_drift_kpa=350.0,
+                    temperature=1.1, learning_rate=0.05, max_grad_norm=2.0, decay_rate=0.95,
+                    parent_epoch_id=active.epoch_id, activation_reason="winter_ridge_trial",
+                )
+                trial.publish_epoch(trial_v2, expected_version=1, activate=True)
+                trial.submit_convoy_batch(
+                    "trial-v2-batch",
+                    [leg.to_dict() for leg in self.generate_synthetic_legs(8, seed=seed + 9, rule=trial_v2)],
+                    flush=False,
+                )
+                trial.rollback_epoch(active.epoch_id, reason="fault_replay_restore")
+                rollback_restore_exact = (
+                    trial.get_state()["corridor_stats"] == pre_rollback_stats
+                    and trial.get_state()["stepper_state"]["weights"] == pre_rollback_weights
+                )
+
+                shadow_rule = PolarEpochRule(
+                    epoch_id="polar-ep-trial-shadow", version=3,
+                    watermark_ts=active.watermark_ts + 600,
+                    baseline_resistance_kpa=active.baseline_resistance_kpa, max_drift_kpa=320.0,
+                    temperature=1.05, learning_rate=0.05, max_grad_norm=1.8, decay_rate=0.95,
+                    mode="shadow", parent_epoch_id=active.epoch_id,
+                )
+                trial.publish_epoch(shadow_rule, expected_version=2, activate=False)
+                primary_stats_before = trial.get_state()["corridor_stats"]
+                shadow_res = trial.submit_convoy_batch(
+                    "trial-shadow", trial_legs[:8], shadow_epoch_id=shadow_rule.epoch_id
+                )
+                shadow_isolation_verified = (
+                    bool(shadow_res.get("shadow_mode"))
+                    and trial.get_state()["corridor_stats"] == primary_stats_before
+                    and shadow_rule.epoch_id in trial.get_state()["shadow_epochs"]
+                )
+                arbitration = trial.arbitrate_shadow(shadow_rule.epoch_id)
+                routing_verdict = arbitration["decision"]["verdict"]
+                routing_verified = (
+                    routing_verdict in ("promote", "hold", "rollback")
+                    and arbitration["decision"]["within_budget"]
+                )
+
+                stale_epoch_fencing_verified = False
+                try:
+                    trial.submit_convoy_batch(
+                        "trial-stale", trial_legs[:2], expected_epoch_id=trial_v2.epoch_id
+                    )
+                except _VersionGuardError:
+                    stale_epoch_fencing_verified = True
+            finally:
+                trial.close()
+
+            all_passed = (
+                parity.all_passed and optimistic_lock_caught and idempotent_ok
+                and retraction_delta <= 1e-12 and cleared > 0 and rollback_restore_exact
+                and shadow_isolation_verified and stale_epoch_fencing_verified and routing_verified
+            )
             return FaultReplayReport(
-                all_passed=parity.all_passed and optimistic_lock_caught and idempotent_ok and retraction_delta <= 1e-12 and cleared > 0,
+                all_passed=all_passed,
                 parity_passed=parity.all_passed, optimistic_lock_caught=optimistic_lock_caught,
                 idempotent_replay_verified=idempotent_ok, retraction_exact_delta=retraction_delta,
                 rollback_cleared_pending=cleared,
-                details={"parity": parity.to_dict(), "switch_summary": switch_summary.to_dict()},
+                rollback_restore_exact=rollback_restore_exact,
+                shadow_isolation_verified=shadow_isolation_verified,
+                stale_epoch_fencing_verified=stale_epoch_fencing_verified,
+                routing_verdict=routing_verdict,
+                details={
+                    "parity": parity.to_dict(),
+                    "switch_summary": switch_summary.to_dict(),
+                    "routing_decision": arbitration["decision"],
+                },
             )
         finally:
             store.close()

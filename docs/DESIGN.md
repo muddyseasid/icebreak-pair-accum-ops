@@ -36,9 +36,11 @@ hull_escort_align     floe_drift_arbiter           |
                                    |
                                    v
                          convoy_order_bench (Level 4)
+
+routing_arbiter (Level 0, 纯函数裁决)  ──读取──>  workflow 影子/主航道统计与 polar_epoch_store 规则
 ```
 
-顶层 `workflow.py` 串联运行期 6 个业务子包，并将 `polar_epoch_store` 中当前生效的 `PolarEpochRule` 显式下发至 `packice_leg_intake`、`hull_escort_align`、`floe_drift_arbiter` 与 `cargo_weight_step` 四个下游模块，确保规则切换或回滚在全链路同步生效。
+顶层 `workflow.py` 串联运行期 6 个业务子包，并将 `polar_epoch_store` 中当前生效的 `PolarEpochRule` 显式下发至 `packice_leg_intake`、`hull_escort_align`、`floe_drift_arbiter` 与 `cargo_weight_step` 四个下游模块，确保规则切换或回滚在全链路同步生效。`routing_arbiter` 不持有可变状态、不写入存储，仅消费工作流传入的统计快照，故可置于 DAG Level 0 而不引入环依赖。
 
 ## 3. 核心算法与状态一致性设计
 
@@ -69,8 +71,17 @@ hull_escort_align     floe_drift_arbiter           |
 - 规则发布与检查点保存均执行 `expected_version` / `expected_revision` 乐观锁比对，冲突时抛出 `VersionConflictError`。
 - 批次提交以 `batch_key` 作为唯一幂等键，重复重放不重复记账；支持幂等撤回与原子回滚至历史规则版本。
 
-## 4. Phase-2 演进预留
+### 3.7 检查点精确状态与回滚重建
+- `ShardAccumulator` / `CorridorAccumulator` 提供 `to_exact_state` / `from_exact_state`，将定标整数槽位（`10^12` 尺度）、锚点、平移最大 logit、指数分母与加权优先级分子无损序列化。
+- `save_checkpoint` 把该状态嵌入 `corridor_stats_json` 的保留键 `__exact_state__`，人读统计视图保持不变；回滚或进程重启时 `workflow._restore_accumulator` 据此无损重建累加器，旧版无内嵌状态的检查点回退为空累加器，不伪造精度。
 
-1. **动态混合微批拼装对齐**：在 `packice_leg_intake` 与 `convoy_rank_merge` 之间预留 `bucket_packing_hint` 扩展字段，后续可支持多航道动态变长拼批与异构填充对齐。
-2. **双版本影子回滚隔离**：`polar_epoch_store` 的 `polar_epochs` 表已保留 `mode` 与 `parent_epoch_id` 字段，后续可接入主备双版本并行影子打分与独立累积器隔离评估。
-3. **自适应离群分片降权与增量对账快照**：`floe_drift_arbiter` 与 `escort_checkpoints` 已预留 `corridor_digest` 与漂移审计统计结构，后续可扩展连续滑窗分片可信度降权与增量摘要对账。
+### 3.8 双版本影子试跑与预算裁决
+- 影子规则以 `mode="shadow"` 持久化且不激活；`submit_convoy_batch(shadow_epoch_id=...)` 复用同一套 intake→align→arbitrate→reduce 无状态管线，但写入按影子版本隔离的 `_shadow_accumulators`，不触碰提交表、主累加器、stepper 与检查点——新规试跑期间主规则照常发布名次。
+- `promote_shadow_epoch` 在单个 `BEGIN IMMEDIATE` 事务内同时做乐观版本校验与「目标行仍为未激活 shadow」状态校验，并发提升严格单赢家；请求级 `expected_epoch_id` 围栏让钉在过期版本上的生产者在任何写入前收到 `VersionGuardError`（HTTP 409）。
+- `routing_arbiter` 以 O(K) 纯标准库计算排名/权重/优先级漂移与隔离增量比，结合最小样本数输出确定性 `promote`/`hold`/`rollback` 与逐条依据；裁决自身用 perf_counter 与 tracemalloc 快照计量，超预算（默认 5ms、256KiB）强制 `hold`，回答「久等错过补给窗口、早切打乱编队」的换版时机问题。
+
+## 4. Phase-2 落地与后续预留
+
+1. **动态混合微批拼装对齐**：`packice_leg_intake` 与 `convoy_rank_merge` 之间的 `bucket_packing_hint` 扩展字段继续保留，后续可支持多航道动态变长拼批与异构填充对齐。
+2. **双版本影子回滚隔离（已落地）**：`polar_epochs` 的 `mode` 与 `parent_epoch_id` 字段已驱动主备双版本并行影子打分、独立累积器隔离、单赢家提升与回滚重建；后续可扩展为多影子并行 A/B。
+3. **自适应离群分片降权与增量对账快照（部分落地）**：`escort_checkpoints.corridor_digest` 与检查点内嵌精确状态已支持增量摘要对账与精确恢复；连续滑窗分片可信度降权仍为后续扩展。

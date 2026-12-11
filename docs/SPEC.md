@@ -44,22 +44,39 @@
   - 返回所有可用方法与路径列表。
 - `POST /api/v1/polar/convoys` → `200 OK`（重复 `batch_key` 返回 `idempotent_replay: true`；参数错误返回 `400`；版本冲突返回 `409`）
   - 请求体：`{"batch_key": "...", "legs": [...], "flush": true}`
-  - 响应体：包含接入统计、浮冰隔离统计、航道归约结果、权重更新状态与检查点摘要。
+  - Phase-2 可选字段：
+    - `expected_epoch_id`：将请求钉在指定规则版本上；与当前活跃版本不一致时在任何状态变更前拒绝并返回 `409 version_conflict`（过期生产者围栏）。
+    - `shadow_epoch_id`：以只读影子模式评估该批船期，主规则继续按旧规发布名次；影子结果不写提交记录、不更新主权重与检查点。
+  - 响应体：包含接入统计、浮冰隔离统计、航道归约结果、权重更新状态与检查点摘要（影子模式另含 `shadow_mode`、影子/主航道对照与影子计数）。
 - `GET /api/v1/polar/state` → `200 OK`
-  - 返回当前生效规则、排序权重向量、待提交微批计数、各航道累计状态与最新检查点。
+  - 返回当前生效规则、排序权重向量、待提交微批计数、各航道累计状态、活跃影子版本列表与最新检查点。
 - `GET /api/v1/polar/audit` → `200 OK`
   - 返回提交记录列表、撤回记录与规则版本历史。
 - `POST /api/v1/polar/rollback` → `200 OK`（目标版本不存在返回 `404`）
   - 请求体：`{"target_epoch_id": "...", "reason": "..."}`
-  - 响应体：回滚后的生效规则、被清理的旧版本未提交梯度计数与新状态摘要。
+  - 响应体：回滚后的生效规则、被清理的旧版本未提交梯度计数、从最新检查点**精确重建的目标版航道累计**（`restored_corridor_stats`）与新状态摘要。
+- `POST /api/v1/polar/shadow-epochs` → `200 OK`（乐观锁冲突返回 `409`，参数错误返回 `400`）
+  - 请求体：新规则全量字段 + `expected_version`；以 `mode="shadow"`、`is_active=false` 发布，不影响主规则。
+- `POST /api/v1/polar/promote-shadow` → `200 OK`（乐观锁/重复提升冲突返回 `409`，未知版本返回 `404`）
+  - 请求体：`{"shadow_epoch_id": "...", "expected_version": N, "reason": "..."}`
+  - 单赢家原子提升：`BEGIN IMMEDIATE` 内校验目标行仍为未激活 `shadow`，并发提升仅一个成功。
+- `POST /api/v1/polar/arbitrate` → `200 OK`（无影子试跑数据返回 `400`，未知影子版本返回 `404`）
+  - 请求体：`{"shadow_epoch_id": "...", "primary_regression": false}`
+  - 响应体：`promote` / `hold` / `rollback` 裁决、目标版本、是否在预算内、逐条依据 `reasons`、各项漂移指标与本次裁决实测时延/内存开销。
+- `GET /api/v1/polar/shadow-state?shadow_epoch_id=...` → `200 OK`
+  - 返回只读影子试跑的规则、影子航道累计与批次/隔离计数。
 
 ## 4. 存储表结构 (`polar_epoch_store`)
 
 1. `polar_epochs`：记录冰级规则版本、版本号、水位、冰厚基线、漂移上限、温度、学习率、范数限幅、衰减率、激活标志及扩展字段（`mode`、`parent_epoch_id`）。
 2. `convoy_commits`：以 `batch_key` 为主键记录所属 `epoch_id`、批次指纹、有效与隔离计数、撤回标记与撤回原因。
 3. `escort_checkpoints`：记录检查点修订号 `revision`、关联 `epoch_id`、步数、权重向量 JSON、航道摘要 JSON 与 SHA-256 摘要值。
+   - 航道摘要 JSON 在保留人读统计视图的同时，于保留键 `__exact_state__` 内嵌每个航道累加器槽位的**无损定标整数状态**（`scaled_sum_d`、`scaled_sum_d2`、`scaled_grad_sums`、锚点、平移最大 logit、指数分母等），供回滚/重启精确重建 `ShardAccumulator`；无该键的历史检查点仍可读取，按空累加器兜底。
 
-## 5. 后续扩展兼容约定
+## 5. 双版本影子与换版裁决约定（Phase-2 已落地）
 
-- `POST /api/v1/polar/convoys` 可在 Phase-2 兼容可选 `packing_mode` 与 `shadow_epoch_id` 字段，v1 未传入时默认采用单激活版本确定性归约。
-- `escort_checkpoints` 已保留 `corridor_digest` 字段，可用于 Phase-2 增量对账快照比对与异常分片自适应降权审计。
+- `POST /api/v1/polar/convoys` 的 `packing_mode` 仍为后续预留；`shadow_epoch_id` 已实现：影子试跑与主规则消费同一批候选，但走独立的只读影子流水线与独立 `ShardAccumulator`，主规则名次、权重、提交记录与检查点完全不变。
+- 影子规则以 `polar_epochs.mode = "shadow"`、`is_active = 0` 持久化；`promote_shadow_epoch` 在单个 `BEGIN IMMEDIATE` 事务内完成乐观版本校验 + 影子行状态校验 + 激活切换，保证并发转正式只有一个赢家，其余返回 `409`。
+- `expected_epoch_id` 提供请求级版本围栏：钉在过期版本上的请求在任何数值归约或写入前抛出 `VersionGuardError` 并映射为 `409`。
+- `routing_arbiter` 为纯标准库 O(K) 裁决服务：基于影子/主航道统计的最大排名漂移、权重漂移、优先级漂移、隔离增量比与最小样本数，输出确定性 `promote`/`hold`/`rollback` 及可读依据；裁决过程自身用 `time.perf_counter` 与 `tracemalloc` 快照实测时延与内存，超出预算（默认 5ms / 256KiB）强制 `hold` 并在依据中标注。
+- 回滚通过检查点内嵌的精确定标状态无损重建目标版航道累计与排序权重，回退后 `GET /api/v1/polar/state` 立即可读目标版累计；定标整数加法的结合/交换性保证极端冰阻批次乱序续跑与整批结果严格一致。

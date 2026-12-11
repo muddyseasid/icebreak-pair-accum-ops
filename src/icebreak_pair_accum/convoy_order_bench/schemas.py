@@ -63,6 +63,10 @@ class FaultReplayReport:
     idempotent_replay_verified: bool
     retraction_exact_delta: float
     rollback_cleared_pending: int
+    rollback_restore_exact: bool = False
+    shadow_isolation_verified: bool = False
+    stale_epoch_fencing_verified: bool = False
+    routing_verdict: str = "not_evaluated"
     details: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:

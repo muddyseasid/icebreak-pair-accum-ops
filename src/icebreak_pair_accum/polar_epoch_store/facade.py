@@ -180,6 +180,46 @@ class PolarEpochStore:
             updated = cur.execute("SELECT * FROM polar_epochs WHERE epoch_id = ?;", (target_epoch_id,)).fetchone()
             return self._row_to_epoch(updated)
 
+    def promote_shadow_epoch(
+        self, shadow_epoch_id: str, expected_version: int, reason: str = "shadow_promotion"
+    ) -> PolarEpochRule:
+        """Atomically promote a shadow-mode epoch row to the active primary rule.
+
+        Uses BEGIN IMMEDIATE plus an optimistic check on the current max version
+        so two concurrent promotions cannot both succeed; a stale producer loses
+        the race with VersionConflictError.
+        """
+        with self._immediate_tx() as cur:
+            row = cur.execute(
+                "SELECT * FROM polar_epochs WHERE epoch_id = ?;", (shadow_epoch_id,)
+            ).fetchone()
+            if row is None:
+                raise EpochNotFoundError(f"Cannot promote unknown shadow epoch: {shadow_epoch_id}")
+            current_max = int(
+                cur.execute("SELECT COALESCE(MAX(version), 0) AS v FROM polar_epochs;").fetchone()["v"]
+            )
+            if current_max != expected_version:
+                raise VersionConflictError(
+                    f"Shadow promotion conflict: expected version {expected_version}, actual {current_max}"
+                )
+            # Promotion is a one-way, single-winner transition. BEGIN IMMEDIATE
+            # serializes writers, so only the first caller still observes the
+            # inactive shadow row; racing callers see mode='primary' and conflict.
+            if int(row["is_active"]) == 1 or str(row["mode"]) != "shadow":
+                raise VersionConflictError(
+                    f"Shadow epoch {shadow_epoch_id} was already promoted or is not in shadow mode"
+                )
+            cur.execute("UPDATE polar_epochs SET is_active = 0 WHERE is_active = 1;")
+            cur.execute(
+                "UPDATE polar_epochs SET is_active = 1, mode = 'primary', activation_reason = ?"
+                " WHERE epoch_id = ?;",
+                (reason, shadow_epoch_id),
+            )
+            updated = cur.execute(
+                "SELECT * FROM polar_epochs WHERE epoch_id = ?;", (shadow_epoch_id,)
+            ).fetchone()
+            return self._row_to_epoch(updated)
+
     def record_convoy_commit(
         self, batch_key: str, epoch_id: str, active_digest: str,
         active_count: int, masked_count: int, quarantined_count: int, future_leaked_count: int,
@@ -213,10 +253,20 @@ class PolarEpochStore:
     def save_checkpoint(
         self, epoch_id: str, step_count: int, weights: tuple[float, ...],
         corridor_stats: dict[str, dict[str, Any]], expected_revision: int | None = None,
+        exact_accumulator_state: dict[str, Any] | None = None,
     ) -> EscortCheckpoint:
-        """Persist an escort checkpoint with optional optimistic revision checking."""
+        """Persist an escort checkpoint with optional optimistic revision checking.
+
+        ``corridor_stats`` remains the human-readable per-corridor stat view. When
+        ``exact_accumulator_state`` is provided it is embedded under the reserved
+        ``__exact_state__`` key so rollback can losslessly rebuild fixed-point
+        accumulators; checkpoints written without it stay fully supported.
+        """
         weights_json = json.dumps([round(float(w), 12) for w in weights], separators=(",", ":"))
-        corridor_json = json.dumps(corridor_stats, sort_keys=True, separators=(",", ":"))
+        persisted_stats = dict(corridor_stats)
+        if exact_accumulator_state is not None:
+            persisted_stats["__exact_state__"] = exact_accumulator_state
+        corridor_json = json.dumps(persisted_stats, sort_keys=True, separators=(",", ":"))
         corridor_digest = hashlib.sha256(corridor_json.encode("utf-8")).hexdigest()[:16]
         checkpoint_digest = hashlib.sha256(
             f"{epoch_id}|{step_count}|{weights_json}|{corridor_digest}".encode("utf-8")

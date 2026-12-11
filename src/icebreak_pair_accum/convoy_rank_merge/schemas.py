@@ -85,6 +85,39 @@ class CorridorAccumulator:
             self.anchor_kpa + mean_d, var, (mg[0], mg[1], mg[2], mg[3]), wp,
         )
 
+    def to_exact_state(self) -> dict[str, Any]:
+        """Serialize every accumulator slot losslessly for checkpoint-based restoration."""
+        return {
+            "corridor": self.corridor,
+            "anchor_kpa": self.anchor_kpa,
+            "active_count": int(self.active_count),
+            "masked_count": int(self.masked_count),
+            "quarantined_count": int(self.quarantined_count),
+            "scaled_sum_d": int(self.scaled_sum_d),
+            "scaled_sum_d2": int(self.scaled_sum_d2),
+            "scaled_grad_sums": [int(v) for v in self.scaled_grad_sums],
+            "max_scaled_logit": self.max_scaled_logit,
+            "exp_denom": self.exp_denom,
+            "weighted_priority_num": self.weighted_priority_num,
+        }
+
+    @classmethod
+    def from_exact_state(cls, payload: dict[str, Any]) -> "CorridorAccumulator":
+        grads = payload.get("scaled_grad_sums", [0, 0, 0, 0])
+        return cls(
+            corridor=str(payload["corridor"]),
+            anchor_kpa=float(payload.get("anchor_kpa", 0.0)),
+            active_count=int(payload.get("active_count", 0)),
+            masked_count=int(payload.get("masked_count", 0)),
+            quarantined_count=int(payload.get("quarantined_count", 0)),
+            scaled_sum_d=int(payload.get("scaled_sum_d", 0)),
+            scaled_sum_d2=int(payload.get("scaled_sum_d2", 0)),
+            scaled_grad_sums=(int(grads[0]), int(grads[1]), int(grads[2]), int(grads[3])),
+            max_scaled_logit=float(payload.get("max_scaled_logit", 0.0)),
+            exp_denom=float(payload.get("exp_denom", 0.0)),
+            weighted_priority_num=float(payload.get("weighted_priority_num", 0.0)),
+        )
+
 
 @dataclass(frozen=True)
 class ShardAccumulator:
@@ -112,6 +145,21 @@ class ShardAccumulator:
 
     def to_stats_dict(self) -> dict[str, dict[str, Any]]:
         return {cor: self.corridors[cor].to_stat().to_dict() for cor in sorted(self.corridors)}
+
+    def to_exact_state(self) -> dict[str, Any]:
+        """Lossless snapshot of every per-corridor fixed-point slot for exact rollback restore."""
+        return {
+            "epoch_id": self.epoch_id,
+            "corridors": [self.corridors[cor].to_exact_state() for cor in sorted(self.corridors)],
+        }
+
+    @classmethod
+    def from_exact_state(cls, payload: dict[str, Any]) -> "ShardAccumulator":
+        corridors = {
+            state["corridor"]: CorridorAccumulator.from_exact_state(state)
+            for state in payload.get("corridors", ())
+        }
+        return cls(epoch_id=str(payload["epoch_id"]), corridors=corridors)
 
 
 @dataclass(frozen=True)

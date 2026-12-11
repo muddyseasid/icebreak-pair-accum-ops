@@ -167,6 +167,23 @@ class TestConvoyRankMerge(unittest.TestCase):
         self.assertEqual(acc.total_active, 0)
         self.assertEqual(acc.to_stats_dict(), {})
 
+    def test_exact_state_round_trip_preserves_all_fixed_point_slots(self) -> None:
+        legs = _build_legs(9)
+        _, acc = self._reduce_subset(legs)
+        restored = type(acc).from_exact_state(acc.to_exact_state())
+        self.assertEqual(restored.epoch_id, acc.epoch_id)
+        self.assertEqual(restored.to_exact_state(), acc.to_exact_state())
+        self.assertEqual(restored.to_stats_dict(), acc.to_stats_dict())
+        self.assertEqual(restored.total_scaled_grad_sums, acc.total_scaled_grad_sums)
+        for corridor in acc.corridors:
+            before = acc.corridors[corridor]
+            after = restored.corridors[corridor]
+            self.assertEqual(after.scaled_sum_d, before.scaled_sum_d)
+            self.assertEqual(after.scaled_sum_d2, before.scaled_sum_d2)
+            self.assertEqual(after.anchor_kpa, before.anchor_kpa)
+            self.assertEqual(after.exp_denom, before.exp_denom)
+            self.assertEqual(after.max_scaled_logit, before.max_scaled_logit)
+
 
 if __name__ == "__main__":
     unittest.main()
